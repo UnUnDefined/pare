@@ -46,7 +46,8 @@ import bitwuzla
 import z3
 from z3 import z3core as z
 
-from .solver_pool import DualRunner, KeptZ3, side_by_side
+from . import ackermann
+from .solver_pool import Disagreement, DualRunner, KeptZ3, side_by_side
 from .terms import closure, mask, table_value
 
 try:
@@ -288,6 +289,49 @@ def _lee_enabled():
     return _lee_binary() is not None
 
 
+def _ackermann_mode():
+    raw = (os.environ.get("EVIS_ACKERMANN_LEE") or "auto").strip().lower()
+    if raw in ("0", "off", "false", "no"):
+        return "0"
+    if raw in ("1", "on", "true", "yes"):
+        return "1"
+    return "auto"
+
+
+def _ackermann_enabled():
+    return _ackermann_mode() != "0" and _lee_enabled()
+
+
+def _ackermann_verify_mode():
+    """2nd-solver verification mode for Ackermann-primary proofs: 'orig' (zero-trust original QF_AUFBV), 'ack' (pure QF_BV Ack), or 'auto' (orig then ack fallback)."""
+    raw = (os.environ.get("EVIS_ACKERMANN_VERIFY") or "auto").strip().lower()
+    return raw if raw in ("auto", "orig", "ack") else "auto"
+
+
+def _ackermann_order_mode():
+    """Layer-1 Session routing order: 'second' (default), 'after_kept', or 'first'."""
+    raw = (os.environ.get("EVIS_ACKERMANN_ORDER") or "second").strip().lower()
+    return raw if raw in ("after_kept", "second", "first") else "second"
+
+
+ACKERMANN_STATS = {
+    "queries_total": 0,
+    "ack_lowered": 0,
+    "ack_bailed": 0,
+    "lee_primary_sat": 0,
+    "lee_primary_unsat": 0,
+    "lee_second_unsat": 0,
+    "lee_rescued_unsat": 0,
+    "lee_rescued_sat": 0,
+    "z3_fallback": 0,
+}
+
+
+def reset_ackermann_stats():
+    for k in ACKERMANN_STATS:
+        ACKERMANN_STATS[k] = 0
+
+
 def _is_pure_bv_text(text):
     return (
         "(Array " not in text
@@ -311,7 +355,7 @@ def _l1_lee_preexec():
 
 
 class _L1LeeProc:
-    """Persistent single-threaded `pare-bv-sat --serve --threads 1` worker for Layer-1 pure-BV XOR queries."""
+    """Persistent single-threaded `pare-bv-sat --serve --threads 1` worker for Layer-1 pure-BV & Ackermannized queries."""
 
     def __init__(self):
         self.binary = None
@@ -319,21 +363,28 @@ class _L1LeeProc:
         self.buf = bytearray()
 
     def close(self, kill=True):
-        if self.proc is not None:
-            for s in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+        proc = self.proc
+        self.proc = None
+        self.buf = bytearray()
+        if proc is not None:
+            for s in (proc.stdin, proc.stdout, proc.stderr):
                 try:
                     if s:
                         s.close()
-                except Exception:
+                except BaseException:
                     pass
             if kill:
                 try:
-                    self.proc.kill()
-                    self.proc.wait(timeout=2)
-                except Exception:
+                    proc.kill()
+                except BaseException:
                     pass
-            self.proc = None
-            self.buf = bytearray()
+                try:
+                    proc.wait(timeout=2)
+                except BaseException:
+                    pass
+            elif proc.returncode is None:
+                # Detached in a forked child: parent owns this subprocess, silence Popen.__del__ ResourceWarning.
+                proc.returncode = 0
 
     def _ensure(self, binary):
         if self.proc is None or self.proc.poll() is not None or self.binary != binary:
@@ -349,17 +400,18 @@ class _L1LeeProc:
             os.set_blocking(self.proc.stderr.fileno(), False)
             self.buf = bytearray()
 
-    def ask(self, binary, text, limit_ms, want_model=False):
+    def ask(self, binary, text, limit_ms, want_model=False, fraig=None):
         try:
             self._ensure(binary)
         except Exception:
             return "unknown", None, QUESTION_MS, False
+        use_fraig = (text.count("(bvxor ") >= XOR_KISSAT_MIN) if fraig is None else bool(fraig)
         payload = memoryview((json.dumps({
             "cmd": "solve_smt2",
             "smt2": text,
             "timeout_ms": max(1, int(limit_ms)),
             "produce_model": bool(want_model),
-            "fraig": True,
+            "fraig": use_fraig,
             "emit_cuts": False,
             "max_threads": 1,
         }, separators=(",", ":")) + "\n").encode("utf-8"))
@@ -370,54 +422,60 @@ class _L1LeeProc:
         poll.register(in_fd, select.POLLOUT)
         poll.register(out_fd, select.POLLIN)
         poll.register(err_fd, select.POLLIN)
-        while True:
-            nl = self.buf.find(b"\n")
-            if nl >= 0:
-                line = bytes(self.buf[:nl])
-                del self.buf[:nl + 1]
-                try:
-                    obj = json.loads(line.decode("utf-8", "replace"))
-                except Exception:
+        try:
+            while True:
+                nl = self.buf.find(b"\n")
+                if nl >= 0:
+                    line = bytes(self.buf[:nl])
+                    del self.buf[:nl + 1]
+                    try:
+                        obj = json.loads(line.decode("utf-8", "replace"))
+                    except Exception:
+                        self.close()
+                        return "unknown", None, QUESTION_MS, False
+                    if not isinstance(obj, dict) or not obj.get("ok"):
+                        return "unknown", None, QUESTION_MS, False
+                    ans = obj.get("status", "unknown")
+                    if ans not in ("unsat", "sat", "unknown"):
+                        return "unknown", None, QUESTION_MS, False
+                    cost = QUESTION_MS + 1e-4 * int(obj.get("aig_nodes", 0)) + 0.05 * int(obj.get("fraig_sat_checks", 0))
+                    model = obj.get("model") if (want_model and ans == "sat" and isinstance(obj.get("model"), dict)) else None
+                    return ans, model, cost, False
+                left = deadline - time.monotonic()
+                if left <= 0:
                     self.close()
-                    return "unknown", None, QUESTION_MS, False
-                if not isinstance(obj, dict) or not obj.get("ok"):
-                    return "unknown", None, QUESTION_MS, False
-                ans = obj.get("status", "unknown")
-                if ans not in ("unsat", "sat", "unknown"):
-                    return "unknown", None, QUESTION_MS, False
-                cost = QUESTION_MS + 1e-4 * int(obj.get("aig_nodes", 0)) + 0.05 * int(obj.get("fraig_sat_checks", 0))
-                model = obj.get("model") if (want_model and ans == "sat" and isinstance(obj.get("model"), dict)) else None
-                return ans, model, cost, False
-            left = deadline - time.monotonic()
-            if left <= 0:
-                self.close()
-                return "unknown", None, float(limit_ms), True
-            for fd, ev in poll.poll(min(left, 0.2) * 1000.0):
-                if fd == in_fd and (ev & select.POLLOUT):
-                    try:
-                        n = os.write(in_fd, payload[sent:sent + 65536])
-                        sent += n
-                        if sent >= len(payload):
-                            poll.unregister(in_fd)
-                    except BlockingIOError:
-                        pass
-                    except OSError:
-                        self.close()
-                        return "unknown", None, QUESTION_MS, False
-                elif fd == out_fd and (ev & (select.POLLIN | select.POLLHUP)):
-                    try:
-                        chunk = os.read(out_fd, 65536)
-                    except BlockingIOError:
-                        chunk = b""
-                    if not chunk:
-                        self.close()
-                        return "unknown", None, QUESTION_MS, False
-                    self.buf.extend(chunk)
-                elif fd == err_fd and (ev & select.POLLIN):
-                    try:
-                        os.read(err_fd, 65536)
-                    except BlockingIOError:
-                        pass
+                    return "unknown", None, float(limit_ms), True
+                for fd, ev in poll.poll(min(left, 0.2) * 1000.0):
+                    if fd == in_fd and (ev & select.POLLOUT):
+                        try:
+                            n = os.write(in_fd, payload[sent:sent + 65536])
+                            sent += n
+                            if sent >= len(payload):
+                                poll.unregister(in_fd)
+                        except BlockingIOError:
+                            pass
+                        except OSError:
+                            self.close()
+                            return "unknown", None, QUESTION_MS, False
+                    elif fd == out_fd and (ev & (select.POLLIN | select.POLLHUP)):
+                        try:
+                            chunk = os.read(out_fd, 65536)
+                        except BlockingIOError:
+                            chunk = b""
+                        if not chunk:
+                            self.close()
+                            return "unknown", None, QUESTION_MS, False
+                        self.buf.extend(chunk)
+                    elif fd == err_fd and (ev & select.POLLIN):
+                        try:
+                            os.read(err_fd, 65536)
+                        except BlockingIOError:
+                            pass
+        except BaseException:
+            # SIGALRM (`Hung`) or any interrupt mid-request can leave partial bytes in stdin
+            # or an unread response in stdout: kill & reset immediately so the next query is spotless.
+            self.close(kill=True)
+            raise
 
 
 _L1_LEE = _L1LeeProc()
@@ -439,12 +497,12 @@ atexit.register(_l1_lee_close)
 os.register_at_fork(before=lambda: _L1_LEE_LOCK.acquire(), after_in_parent=lambda: _L1_LEE_LOCK.release(), after_in_child=_l1_lee_forked)
 
 
-def _run_lee_text(text, limit, want_model=False):
+def _run_lee_text(text, limit, want_model=False, fraig=None):
     binary = _lee_binary()
     if not binary:
         return "unknown", None
     with _L1_LEE_LOCK:
-        ans, model, cost, late = _L1_LEE.ask(binary, text, limit, want_model)
+        ans, model, cost, late = _L1_LEE.ask(binary, text, limit, want_model, fraig=fraig)
     if ans in ("unsat", "sat"):
         CLOCK.overdue += late
         CLOCK.spend(cost)
@@ -812,6 +870,89 @@ def _run_both(text, limit):
     return a, _run_z3(text, limit) if a == "unsat" else None, first
 
 
+def _run_ackermann_text(text, limit):
+    """Attempt bounded-memory Ackermannization of non-pure QF_AUFBV SMT-LIB2 text.
+
+    Returns `(verdict, first_ms)` if decided with strict 2-solver independence for `unsat`,
+    or `None` to fall back cleanly to original `_run_both(text, limit)`.
+    """
+    vmode = _ackermann_verify_mode()
+    xor_heavy = text.count("(bvxor ") >= XOR_KISSAT_MIN
+    start = CLOCK.ms
+
+    # Option A (`ack`) or XOR-heavy: Ackermannize first -> pare-bv-sat -> Bitwuzla(Ack)/orig verification.
+    if vmode == "ack" or xor_heavy:
+        ack = ackermann.ackermannize_smt2(text)
+        if ack is None:
+            ACKERMANN_STATS["ack_bailed"] += 1
+            return None
+        ACKERMANN_STATS["ack_lowered"] += 1
+        a, _ = _run_lee_text(ack.smt2, limit, want_model=False)
+        first = CLOCK.ms - start
+        if a == "unknown":
+            return None
+        if a == "sat":
+            ACKERMANN_STATS["lee_primary_sat"] += 1
+            return "sat", first
+        ACKERMANN_STATS["lee_primary_unsat"] += 1
+        b = _run_bitwuzla(ack.smt2, limit)
+        if b == "sat":
+            raise Disagreement("pare-bv-sat(Ack) says unsat, Bitwuzla(Ack) says sat")
+        if b == "unknown":
+            b = _run_bitwuzla(text, limit)
+            if b == "sat":
+                raise Disagreement("pare-bv-sat(Ack) says unsat, Bitwuzla says sat")
+        if b == "unknown":
+            ACKERMANN_STATS["z3_fallback"] += 1
+            b = _run_z3(text, limit)
+            if b == "sat":
+                raise Disagreement("pare-bv-sat(Ack) says unsat, Z3 says sat")
+        return b, first
+
+    # Default / Option B (`orig`/`auto`): run Bitwuzla on original QF_AUFBV first (zero parse overhead on `sat`,
+    # zero-trust on Ackermannizer!), then verify `unsat` via `pare-bv-sat(Ack)` instead of slow Z3!
+    a = _run_bitwuzla(text, limit)
+    first = CLOCK.ms - start
+    if a == "sat":
+        return "sat", first
+    ack = ackermann.ackermannize_smt2(text)
+    if ack is None:
+        ACKERMANN_STATS["ack_bailed"] += 1
+        if a == "unsat":
+            ACKERMANN_STATS["z3_fallback"] += 1
+            b = _agree(_run_z3(text, limit))
+            return b, first
+        return None
+    ACKERMANN_STATS["ack_lowered"] += 1
+    r_lee, _ = _run_lee_text(ack.smt2, limit, want_model=False)
+    if a == "unsat":
+        if r_lee == "sat":
+            raise Disagreement("Bitwuzla says unsat, pare-bv-sat(Ack) says sat")
+        if r_lee == "unsat":
+            ACKERMANN_STATS["lee_second_unsat"] += 1
+            return "unsat", first
+        ACKERMANN_STATS["z3_fallback"] += 1
+        b = _agree(_run_z3(text, limit))
+        return b, first
+    # Bitwuzla(orig) returned `unknown` -> rescue via pare-bv-sat(Ack) + Bitwuzla(Ack) / Z3!
+    if r_lee == "sat":
+        ACKERMANN_STATS["lee_rescued_sat"] += 1
+        return "sat", CLOCK.ms - start
+    if r_lee == "unsat":
+        b = _run_bitwuzla(ack.smt2, limit) if vmode == "auto" else "unknown"
+        if b == "sat":
+            raise Disagreement("pare-bv-sat(Ack) says unsat, Bitwuzla(Ack) says sat")
+        if b == "unknown":
+            ACKERMANN_STATS["z3_fallback"] += 1
+            b = _run_z3(text, limit)
+            if b == "sat":
+                raise Disagreement("pare-bv-sat(Ack) says unsat, Z3 says sat")
+        if b == "unsat":
+            ACKERMANN_STATS["lee_rescued_unsat"] += 1
+        return b, CLOCK.ms - start
+    return None
+
+
 def refute(text, limit=None):
     """The answer of both solvers to SMT-LIB text: 'unsat' only if both say so."""
     limit, kept = limit or TIMEOUT_MS, _shared()
@@ -819,6 +960,14 @@ def refute(text, limit=None):
     if hit is not None:
         return hit.bz_res
     start = CLOCK.ms
+    ACKERMANN_STATS["queries_total"] += 1
+    if _ackermann_enabled() and not _is_pure_bv_text(text):
+        got = _run_ackermann_text(text, limit)
+        if got is not None:
+            res, first = got
+            if kept and res == "unsat":
+                smt_cache.put_many([(text, "unsat", "unsat", first, CLOCK.ms - start - first, [limit])], MODE, _how())
+            return res
     a, b, first = _run_both(text, limit)
     if a != "unsat":
         return a
@@ -831,7 +980,7 @@ def refute(text, limit=None):
 def _agree(b):
     """What Z3 says when Bitwuzla has said unsat. A disagreement is an error, not a result."""
     if b == "sat":
-        raise RuntimeError("Bitwuzla says unsat, Z3 says sat")
+        raise Disagreement("Bitwuzla says unsat, Z3 says sat")
     return b
 
 
@@ -853,6 +1002,8 @@ def _how():
         lv = shared_config.lee_sat_version() if shared_config is not None else None
         if lv:
             extra["lee_xor"] = lv
+            if _ackermann_enabled():
+                extra["ack_lee"] = f"{ackermann.VERSION}:{lv}"
     return shared_config.solver_fingerprint(extra)
 
 
@@ -980,10 +1131,10 @@ class InBitwuzla:
     def sext(self, a, more):
         return self.term(bitwuzla.Kind.BV_SIGN_EXTEND, [a], [more])
 
-    def check(self, facts, limit, sure=False, ts=None):
+    def check(self, facts, limit, sure=False, ts=None, fresh_only=False):
         """`ts`: the same facts as terms of a Builder, to see how much there is to do. `sure`: not only a solver that is kept is asked."""
         self.few = None
-        if limit <= MIDDLE_MS and ts is not None and not (self.kept and self.kept.first > TOO_MANY):
+        if not fresh_only and limit <= MIDDLE_MS and ts is not None and not (self.kept and self.kept.first > TOO_MANY):
             r = self.briefly(facts, min(limit / 2, QUICK_MS) if sure else limit, ts)
             if r != "unknown" or not sure:
                 return r
@@ -1223,11 +1374,11 @@ class Session:
             stack.pop()
         return to, [to.holds(done[key(t)]) for t in ts]
 
-    def ask(self, kind, ts, exact, limit, *how):
+    def ask(self, kind, ts, exact, limit, *how, **more):
         to, facts = self._terms(kind, ts, exact)
         self.calls += 1
         self.given = None
-        return to.check(facts, limit, *how, ts=ts)
+        return to.check(facts, limit, *how, ts=ts, **more)
 
     def refute(self, ts, exact, limit):
         """Can all of these be 1 at once? 'unsat' only if both solvers say no. Without `exact`, a constant table is an
@@ -1249,33 +1400,105 @@ class Session:
             self.asked[key] = hit.bz_res, limit
             return hit.bz_res
         start = CLOCK.ms
+        ACKERMANN_STATS["queries_total"] += 1
         r = "unknown"
-        if _lee_enabled() and limit > MIDDLE_MS and not any(t.uses("select") or (t.uses("lut") and not exact) for t in ts):
-            q_text = text
-            if q_text is None:
-                try:
-                    q_text = smtlib(ts, exact, True)
-                except Unsupported:
-                    q_text = None
-            if q_text and _is_pure_bv_text(q_text) and q_text.count("(bvxor ") >= XOR_KISSAT_MIN:
-                r, model = _run_lee_text(q_text, limit, want_model=True)
-                if r == "sat" and model is not None:
-                    order = _in_order(ts)
-                    vals = {}
-                    for i, t in enumerate(order):
-                        if t.op == "sym":
-                            raw = model.get(f"t{i}")
-                            if isinstance(raw, str) and raw.startswith("0x"):
-                                vals[t.val] = int(raw, 16)
-                    if len(vals) == sum(1 for t in order if t.op == "sym"):
-                        self.given = self.values_of[key] = vals
-                    else:
-                        r = "unknown"
+        primary_is_lee = False
+        lee_ack = None
+        lee_suspected_lie_sat = False
+        ack_tried = False
+        has_mem_or_uf = any(t.uses("select") or (t.uses("lut") and not exact) for t in ts)
+        ack_on = _ackermann_enabled()
+        order_mode = _ackermann_order_mode() if ack_on else "off"
+
+        def _try_lee_ack(cand_limit, require_xor=False):
+            nonlocal ack_tried, lee_ack, lee_suspected_lie_sat
+            cand = ackermann.ackermannize_terms(ts, exact_tables=exact, own_numbers=True)
+            if cand is None:
+                ack_tried = True
+                ACKERMANN_STATS["ack_bailed"] += 1
+                return "unknown", None
+            if require_xor and cand.smt2.count("(bvxor ") < XOR_KISSAT_MIN:
+                return "unknown", None
+            ack_tried = True
+            ACKERMANN_STATS["ack_lowered"] += 1
+            r_l, model = _run_lee_text(cand.smt2, cand_limit, want_model=True)
+            if r_l == "unsat":
+                lee_ack = cand
+                return "unsat", None
+            if r_l == "sat":
+                vals = ackermann.verify_term_model(ts, exact, cand, model)
+                if vals is not None:
+                    return "sat", vals
+                lee_suspected_lie_sat = True
+            return "unknown", None
+
+        # 1. Pure-BV or Ackermannized XOR-heavy (>=32 bvxor, limit > MIDDLE_MS), OR explicit `order_mode == "first"` on QF_AUFBV.
+        if _lee_enabled() and limit > MIDDLE_MS and (not has_mem_or_uf or ack_on):
+            r_l, vals = _try_lee_ack(limit, require_xor=not (ack_on and order_mode == "first" and has_mem_or_uf))
+            if r_l == "sat":
+                self.given = self.values_of[key] = vals
+                r, primary_is_lee = "sat", True
+                ACKERMANN_STATS["lee_primary_sat"] += 1
+            elif r_l == "unsat":
+                r, primary_is_lee = "unsat", True
+                ACKERMANN_STATS["lee_primary_unsat"] += 1
+        elif ack_on and order_mode == "first" and has_mem_or_uf:
+            r_l, vals = _try_lee_ack(limit, require_xor=False)
+            if r_l == "sat":
+                self.given = self.values_of[key] = vals
+                r, primary_is_lee = "sat", True
+                ACKERMANN_STATS["lee_primary_sat"] += 1
+            elif r_l == "unsat":
+                r, primary_is_lee = "unsat", True
+                ACKERMANN_STATS["lee_primary_unsat"] += 1
+
+        # 2. Primary `InBitwuzla` (with optional `after_kept` Lee-Ack fast path once incremental `Kept` returns `unknown`!).
+        bz_ran_full = False
         if r == "unknown":
-            r = self.ask(InBitwuzla, ts, exact, limit, True)
+            if ack_on and order_mode == "after_kept" and not ack_tried and limit <= MIDDLE_MS:
+                # First try incremental `Kept` Bitwuzla (0.2-5 ms on easy queries, zero SMT2 serialization).
+                r = self.ask(InBitwuzla, ts, exact, min(limit / 2, QUICK_MS), False)
+                if r == "unknown":
+                    # Query is non-trivial: run `pare-bv-sat(Ack)` BEFORE spawning a fresh Bitwuzla!
+                    r_l, vals = _try_lee_ack(limit, require_xor=False)
+                    if r_l == "sat":
+                        self.given = self.values_of[key] = vals
+                        r, primary_is_lee = "sat", True
+                        ACKERMANN_STATS["lee_primary_sat"] += 1
+                    elif r_l == "unsat":
+                        r, primary_is_lee = "unsat", True
+                        ACKERMANN_STATS["lee_primary_unsat"] += 1
+                    else:
+                        r = self.ask(InBitwuzla, ts, exact, limit, True, fresh_only=True)
+                        bz_ran_full = True
+            else:
+                r = self.ask(InBitwuzla, ts, exact, limit, True)
+                bz_ran_full = True
+
+        # 2b. Rescue path: if `InBitwuzla` returned `unknown` on a QF_AUFBV query (array-lemma stall)
+        #     or a generous-budget query (> MIDDLE_MS), try `pare-bv-sat(Ack)`!
+        if r == "unknown" and ack_on and not ack_tried and (has_mem_or_uf or limit > MIDDLE_MS):
+            r_l, vals = _try_lee_ack(limit, require_xor=False)
+            if r_l == "sat":
+                self.given = self.values_of[key] = vals
+                r, primary_is_lee = "sat", True
+                ACKERMANN_STATS["lee_rescued_sat"] += 1
+            elif r_l == "unsat":
+                r, primary_is_lee = "unsat", True
+                ACKERMANN_STATS["lee_rescued_unsat"] += 1
+
         first = CLOCK.ms - start
-        if r == "unsat":  # Z3 gets what is left. What takes the two of them longer is better asked in another way
-            r = self._second(ts, exact, int(max(min(limit, CORE_MS), limit - CLOCK.ms + start)))
+
+        # 3. Strict 2-solver independent verification whenever primary returned `unsat`.
+        if r == "unsat":
+            rem = int(max(min(limit, CORE_MS), limit - CLOCK.ms + start))
+            if primary_is_lee:
+                r = self._verify_lee_unsat(ts, exact, rem, lee_ack, skip_orig_bz=bz_ran_full)
+            else:
+                r = self._second(ts, exact, rem)
+            if r == "unsat" and lee_suspected_lie_sat:
+                raise Disagreement("pare-bv-sat says sat (invalid model), Bitwuzla+Z3 say unsat")
+
         self.asked[key] = r, limit
         if text and r != "unknown":
             self._keep(text, ts, exact, limit, r, first, CLOCK.ms - start - first)
@@ -1305,11 +1528,11 @@ class Session:
                 return
         smt_cache.put_many([(text, r, r, bz_ms, z3_ms, note)], MODE, _how())
 
-    def _second(self, ts, exact, limit):
-        """Z3 on what primary solver refuted, in both of its ways. Most facts have no part in it. Bitwuzla names a few that are enough, at
-        once or if the whole is not easy, and if Z3 refutes those, it refutes all."""
-        few = self.solvers[InBitwuzla][0].few if InBitwuzla in self.solvers else None
-        some = ts if few is None else [ts[i] for i in few]
+    def _second_z3(self, ts, exact, limit, few=None, some=None):
+        """Classic Z3 independent verification (with optional Bitwuzla core minimization)."""
+        ACKERMANN_STATS["z3_fallback"] += 1
+        if some is None:
+            some = ts if few is None else [ts[i] for i in few]
         r = _agree(self.ask(InZ3, some, exact, min(limit, EASY_MS)))
         if r == "unknown" and limit > EASY_MS:
             if few is None and InBitwuzla in self.solvers:
@@ -1319,6 +1542,61 @@ class Session:
             for blast, most in ((False, min(limit, CORE_MS)), (True, limit)):
                 r = r if r != "unknown" else _agree(self.ask(InZ3, some, exact, most, blast))
         return r
+
+    def _verify_lee_unsat(self, ts, exact, limit, ack, skip_orig_bz=False):
+        """Independently verify a `pare-bv-sat` `unsat` verdict with Bitwuzla (or Z3 fallback)."""
+        vmode = _ackermann_verify_mode()
+        b = "unknown"
+        if vmode == "ack" and ack is not None:
+            b = _run_bitwuzla(ack.smt2, limit)
+            if b == "sat":
+                raise Disagreement("pare-bv-sat(Ack) says unsat, Bitwuzla(Ack) says sat")
+            if b == "unsat":
+                return "unsat"
+            if not skip_orig_bz:
+                b = self.ask(InBitwuzla, ts, exact, limit, True, fresh_only=True)
+                if b == "sat":
+                    raise Disagreement("pare-bv-sat(Ack) says unsat, Bitwuzla says sat")
+                if b == "unsat":
+                    return "unsat"
+        else:
+            if not skip_orig_bz:
+                b = self.ask(InBitwuzla, ts, exact, limit, True, fresh_only=True)
+                if b == "sat":
+                    raise Disagreement("pare-bv-sat(Ack) says unsat, Bitwuzla says sat")
+                if b == "unsat":
+                    return "unsat"
+            if vmode == "auto" and ack is not None and (ack.num_selects or ack.num_uf_calls):
+                b = _run_bitwuzla(ack.smt2, limit)
+                if b == "sat":
+                    raise Disagreement("pare-bv-sat(Ack) says unsat, Bitwuzla(Ack) says sat")
+                if b == "unsat":
+                    return "unsat"
+        return self._second_z3(ts, exact, limit)
+
+    def _second(self, ts, exact, limit):
+        """Independent second verifier for what InBitwuzla refuted (`unsat`).
+
+        When `_ackermann_enabled()` is on, verifies `some` via `pare-bv-sat` on pure-`QF_BV`
+        `Ack(some)` FIRST (eliminating slow Z3 on bounded-memory and pure-BV queries with zero
+        trust placed in the Ackermannizer, since Bitwuzla already refuted the original QF_AUFBV
+        formula), falling back seamlessly to `InZ3` on bailout or `unknown`.
+        """
+        few = self.solvers[InBitwuzla][0].few if InBitwuzla in self.solvers else None
+        some = ts if few is None else [ts[i] for i in few]
+        if _ackermann_enabled():
+            ack = ackermann.ackermannize_terms(some, exact_tables=exact, own_numbers=True)
+            if ack is not None:
+                ACKERMANN_STATS["ack_lowered"] += 1
+                r_lee, _ = _run_lee_text(ack.smt2, limit, want_model=False)
+                if r_lee == "sat":
+                    raise Disagreement("Bitwuzla says unsat, pare-bv-sat(Ack) says sat")
+                if r_lee == "unsat":
+                    ACKERMANN_STATS["lee_second_unsat"] += 1
+                    return "unsat"
+            else:
+                ACKERMANN_STATS["ack_bailed"] += 1
+        return self._second_z3(ts, exact, limit, few, some)
 
     def example(self, ts, exact):
         """Symbol name -> value for which all of these are 1, right after `refute` said sat. None if the answer is not only
