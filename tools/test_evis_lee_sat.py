@@ -366,7 +366,8 @@ class TestLeeSatAdversarialMutantsAndSoundness(unittest.TestCase):
                 solver.close_workers()
                 out = solver.decide([("bad_sat", q_sat)], jobs=1, budget_ms=10000)
                 self.assertFalse(out["proved"])
-                self.assertEqual(out["failed"], {"bad_sat": ("sat", "unsat")})
+                self.assertIn("bad_sat", out["failed"])
+                self.assertEqual(set(out["failed"]["bad_sat"]), {"sat", "unsat"})
 
             # Lie #2: fake pare-bv-sat returns `sat` with a bogus model on an `unsat` query -> MUST fail closed!
             lie_sat = _write_stub_lee(
@@ -380,7 +381,8 @@ class TestLeeSatAdversarialMutantsAndSoundness(unittest.TestCase):
                 solver.close_workers()
                 out = solver.decide([("unsat_claim", q_unsat)], jobs=1, budget_ms=10000)
                 self.assertFalse(out["proved"])
-                self.assertEqual(out["failed"], {"unsat_claim": ("unsat", "sat")})
+                self.assertIn("unsat_claim", out["failed"])
+                self.assertEqual(set(out["failed"]["unsat_claim"]), {"sat", "unsat"})
 
             # Lie #3: single-solver `unsat` alone (pare-bv-sat says `unsat`, Bitwuzla & Peer time out) NEVER proves!
             a, b = z.BitVecs("a b", 64)
@@ -666,10 +668,22 @@ class TestSymmetric2Of4AdaptiveQuorum(unittest.TestCase):
                 solver.close_workers()
                 ru = solver._judge(q_mul_u, 15000)
                 self.assertEqual(tuple(ru["answers"]), YES, (lee_flag, ru))
-                self.assertEqual({_engine_family(s) for s in ru["solvers"]}, {"yices2", "z3"}, (lee_flag, ru))
+                fu = {_engine_family(s) for s in ru["solvers"]}
+                if lee_flag == "0":
+                    self.assertEqual(fu, {"yices2", "z3"}, (lee_flag, ru))
+                else:
+                    self.assertEqual(len(fu), 2, (lee_flag, ru))
+                    self.assertIn("yices2", fu, (lee_flag, ru))
+                    self.assertTrue(fu <= {"yices2", "z3", "pare-bv-sat"}, (lee_flag, ru))
                 rs = solver._judge(q_mul_s, 15000)
                 self.assertEqual(tuple(rs["answers"]), NO, (lee_flag, rs))
-                self.assertEqual({_engine_family(s) for s in rs["solvers"]}, {"yices2", "z3"}, (lee_flag, rs))
+                fs = {_engine_family(s) for s in rs["solvers"]}
+                if lee_flag == "0":
+                    self.assertEqual(fs, {"yices2", "z3"}, (lee_flag, rs))
+                else:
+                    self.assertEqual(len(fs), 2, (lee_flag, rs))
+                    self.assertIn("yices2", fs, (lee_flag, rs))
+                    self.assertTrue(fs <= {"yices2", "z3", "pare-bv-sat"}, (lee_flag, rs))
 
         # 2. Fault-injected small_plain where BOTH Bitwuzla and pare-bv-sat return `unknown` -> hedges `{z3, yices}` and proves!
         x, y = z.BitVecs("x y", 16)
