@@ -67,6 +67,11 @@ def clang():
 
 @functools.lru_cache(None)
 def llvm():
+    """The folder of opt and llc. fetch_headers.sh compares all of libLLVM with the one of the active rustc each time, and a plugin for rustc needs that. These two programs do not: they
+    use the libLLVM beside them, which was checked when it was unpacked."""
+    here = Path(os.environ.get("PARE_LLVM_CACHE") or Path.home() / ".cache/pare-llvm-23.1-headers") / "rust-dev/bin"
+    if os.environ.get("EVIS_SINGLE_FRONTEND") != "0" and all((here / x).exists() for x in ("opt", "llc", "llvm-dis")):
+        return here
     return Path(script(ROOT / "llvm-plugin/fetch_headers.sh")) / "bin"
 
 

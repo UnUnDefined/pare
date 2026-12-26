@@ -4,7 +4,8 @@
     pass 1, survey                   rustc with the plugin, which changes nothing and writes down what the loops do
     plan                             the engines prove candidates, the arbiter picks, evis_plan.json is written and verified
     no entries                       done: what pass 1 made stays, byte for byte
-    pass 2, apply                    the same command line into a folder of its own. Only the finished library or program is moved over
+    pass 2, apply                    the modules that the plan is about, from where pass 1 had them when the plugin saw them (checkpoint.py). Where that cannot be done, the same
+                                     command line once more, into a folder of its own. Only the finished library or program is moved over
     audit                            the file is an ELF file for x86-64 or an archive, and <file>.evis-lock.json says what is in it
 
 Whatever goes wrong on our side ends with what plain rustc would have made. EVIS_STRICT=1 makes it an error instead. A planner that breaks down is never taken for
@@ -21,6 +22,7 @@ into another folder because Cargo starts those crates as soon as pass 1 has writ
     EVIS_WORKERS   processes that prove at the same time, for each rustc. 1 if nothing is said
     EVIS_CRATES    only these libraries (programs and tests always)
     EVIS_KEEP      a folder that receives the plan, the logs and the contracts of every crate
+    EVIS_SINGLE_FRONTEND   0: pass 2 is always the whole command, as it was before there was a checkpoint.py. evis-cc has its own meaning for it
 """
 import contextlib
 import hashlib
@@ -276,8 +278,9 @@ def candidates(contracts, survey, workers=1, broken=None):
     get the functions as they are now, and not as they were before it (_context.after_link).
     `broken`: a list for the records of planners that break down, and then the others go on. Without it the first of them ends this, see `attempt`."""
     from evis_opt import _context
-    out = []
-    with tempfile.TemporaryDirectory(prefix="evis-linked-") as d, _context.environment(EVIS_DISCOVERY_MODE=os.environ.get("EVIS_DISCOVERY_MODE") or "compile"):
+    out, mode = [], os.environ.get("EVIS_DISCOVERY_MODE") or "compile"
+    # The key of a kept answer has every variable EVIS_* in it that _context.NEUTRAL does not name. How often a front end runs changes no answer.
+    with tempfile.TemporaryDirectory(prefix="evis-linked-") as d, _context.environment(EVIS_DISCOVERY_MODE=mode, EVIS_SINGLE_FRONTEND=None):
         contracts, survey = _context.after_link(contracts, survey, d)
         for name in ENGINES:
             if engines() & {"all", *MAKES[name]}:
@@ -537,7 +540,9 @@ def filter_stderr(raw, limit=600):
 
 def two_pass(compiler, args, back, run=subprocess.run, make_plan=plan):
     """Exit status of the compilation. `run` and `make_plan` can be replaced in tests."""
+    from evis_cli import checkpoint
     crate = next(iter(values(args, "--crate-name")), "crate")
+    fast = checkpoint.fit(compiler, args, back) if run is subprocess.run else None
     keep = os.environ.get("EVIS_KEEP")
     if keep:
         Path(keep).mkdir(parents=True, exist_ok=True)
@@ -548,23 +553,31 @@ def two_pass(compiler, args, back, run=subprocess.run, make_plan=plan):
             if isinstance(p, Path):
                 p.mkdir(parents=True)
         command = [compiler, *args, *back.flags]
-        first = run(command, env=clean(**env), capture_output=True, stdin=subprocess.DEVNULL, close_fds=False)  # Cargo's jobserver is two open files
-        if first.returncode:
+        if fast:
+            fast.begin(work)
+            first = fast.first(env)
+        else:
+            first = run(command, env=clean(**env), capture_output=True, stdin=subprocess.DEVNULL, close_fds=False)  # Cargo's jobserver is two open files
+        failed = first.returncode or fast and fast.link()
+        if not failed or first.returncode == 0 and fast.announced:  # else it is said again below
+            sys.stdout.buffer.write(first.stdout)
+            sys.stderr.buffer.write(first.stderr)
+            sys.stdout.flush(), sys.stderr.flush()
+            if fast and not failed and fast.said is not None:
+                fast.linked()
+        if failed:
             # Is it the program or the plugin? Plain rustc knows, and says it in its own words.
-            again = run([compiler, *args], env=clean(), stdin=subprocess.DEVNULL, close_fds=False)
-            if again.returncode == 0:
+            again = fast.again() if fast and fast.announced else run([compiler, *args], env=clean(), stdin=subprocess.DEVNULL, close_fds=False).returncode
+            if again == 0:
                 say(f"{crate}: the survey failed, compiled without it. {filter_stderr(first.stderr)}")
                 return 1 if strict() else 0
-            return again.returncode
-        sys.stdout.buffer.write(first.stdout)
-        sys.stderr.buffer.write(first.stderr)
-        sys.stdout.flush(), sys.stderr.flush()
+            return again
         back.crate, planned = crate, False
         try:
             count, made, result = make_plan(back, work)
             planned = True
             if count:
-                apply(command, back, work, made, result, crate, run)
+                apply(command, back, work, made, result, crate, run, fast)
         except (Exception, SystemExit) as e:  # noqa: BLE001  (the older planners end with SystemExit)
             if planned and not broke_down(e):
                 say(f"{crate}: unchanged. {type(e).__name__}: {e}"[:900])
@@ -572,21 +585,27 @@ def two_pass(compiler, args, back, run=subprocess.run, make_plan=plan):
                 x = planner_error(getattr(e, "planner", "the plan as a whole" if not planned else "the second pass"), e, worker_died(e), crate)
                 write_errors(work, [*getattr(back, "broken", ()), x])
                 shout(x, "The build stops, because of EVIS_STRICT=1." if strict() else "The crate is what plain rustc makes of it. EVIS_STRICT=1 makes this an error.", trace=strict())
-            return 1 if strict() else 0
-        return 0
+            status = fast.linked() if fast else 0  # also with EVIS_STRICT=1: what plain rustc makes is there, and complete
+            return 1 if strict() else status
+        return fast.linked() if fast else 0
     finally:
+        if fast:
+            fast.close()
         if not keep:
             shutil.rmtree(work, ignore_errors=True)
 
 
-def apply(command, back, work, made, result, crate, run):
-    """Pass 2. Raises, and has changed nothing then."""
+def apply(command, back, work, made, result, crate, run, fast=None):
+    """Pass 2, `fast` from the checkpoints of pass 1. Raises, and has changed nothing then."""
     out = work / "out"
-    out.mkdir()
     again, home = moved(command[1:], out)
-    r = run([command[0], *again], env=clean(**back.apply_env(work, result)), capture_output=True, stdin=subprocess.DEVNULL, close_fds=False)
-    if r.returncode:
-        raise Failed(f"pass 2 failed: {filter_stderr(r.stderr)}")
+    if fast:
+        fast.second(made, back.apply_env(work, result))
+    else:
+        out.mkdir()
+        r = run([command[0], *again], env=clean(**back.apply_env(work, result)), capture_output=True, stdin=subprocess.DEVNULL, close_fds=False)
+        if r.returncode:
+            raise Failed(f"pass 2 failed: {filter_stderr(r.stderr)}")
     log = back.log(work)
     done = [x for x in log if x.get("action") in DONE]
     if not done:
