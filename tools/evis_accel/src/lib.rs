@@ -6,10 +6,21 @@
 //! gives the values. The walk goes in the same order as the one in terms.py, since the names of globals are numbered as they come up.
 //!
 //! No crates. Build: tools/evis_accel/build.sh. The caller holds the only pointer to an object and uses it from one thread.
+#![cfg_attr(test, allow(dead_code))] // without the module for Python nobody uses most of it
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod canon_and_smt; // SMT-LIB2 texts, contracts as JSONL, and many questions at once
+
+// terms of Z3 for tools/pare_x86_core, by way of smt_emit.py there
+mod cpu; // an instruction on random states, by its formulas and by this processor
+mod dag; // a term as a flat array of nodes, and what is read off it: SMT-LIB2, free symbols, identities over GF(2)
+mod eval; // terms on numbers
+#[cfg(not(test))]
+mod py; // the module for Python
+#[cfg(not(test))]
+mod terms; // what z3-py does with single terms
+mod z3; // the functions of libz3
 
 const CONST: u8 = 0;
 const LIN: u8 = 1;

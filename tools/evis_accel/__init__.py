@@ -43,7 +43,7 @@ _live = weakref.WeakSet()  # all arenas
 
 def build():
     """Compile if there is no library, or an older one."""
-    sources = HERE / "src/lib.rs", HERE / "src/canon_and_smt.rs", HERE / "build.sh"
+    sources = *HERE.glob("src/*.rs"), HERE / "build.sh"
     if not LIBRARY.exists() or LIBRARY.stat().st_mtime < max(s.stat().st_mtime for s in sources):
         subprocess.run(["bash", HERE / "build.sh"], check=True, stdout=subprocess.DEVNULL)
     return LIBRARY

@@ -23,7 +23,10 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 import iced_x86 as iced
 import z3 as z
 
-from .solver import Reject, bv, byte_of, extract, from_bytes, require, widen
+from . import smt_emit
+
+smt_emit.install()                               # before anything takes a name from solver.py: EVIS_RUST_SYMEX
+from .solver import Reject, bv, byte_of, extract, from_bytes, require, widen  # noqa: E402
 
 MASK64 = (1 << 64) - 1
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = range(8)
@@ -1081,3 +1084,6 @@ def execute(st: State, ins: iced.Instruction) -> Next:
     out = run(st, ins)
     footprint(ins, st.trace)
     return out
+
+
+smt_emit.attach()
