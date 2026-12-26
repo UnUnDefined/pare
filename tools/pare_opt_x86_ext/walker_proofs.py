@@ -532,7 +532,7 @@ def unknown_callees(text, runs):
 
 def turn(contract, about, text):
     """(evidence, None) or (None, why not). Remembered with every file that has a part in it, the solvers and the meaning of the instructions; a no for the same time only."""
-    question = [["walker"], [hashlib.sha256(f.read_bytes()).hexdigest() for f in shared.files()], contract, about, text, shared.settings(), proofs.solvers()]
+    question = [["walker"], shared.files_hashes(), contract, about, text, shared.settings(), proofs.solvers()]
     return shared.recalled(question, lambda: check(contract, about, text)[:2])
 
 

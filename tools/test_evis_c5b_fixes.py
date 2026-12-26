@@ -127,14 +127,15 @@ class Narrow(unittest.TestCase):
 
     def test_adapters_count_the_bytes(self):
         """What the tables of a kernel let through is counted, whatever the class. The same number as in the evidence, which only people read"""
+        from pare_opt_x86 import byte_class
         entry = lambda name, tables, header, peel=8: dict(base.Adapters.SCAN, **{"class": name}, tables=tables, header=header, peel=peel)  # noqa: E731
-        low = bytes(1 if x in b"\n\r" else 0 for x in range(16)).hex(), bytes([1, *[0] * 15]).hex()  # stops at \n and \r
+        low = [r.hex() for r in byte_class.rows("low", set(range(256)) - set(b"\n\r"))]  # stops at \n and \r (4 tables per byte_class.TABLES["low"])
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             got = adapters.from_x86(self.plan_of(d, entry("eq1", "22" * 16, 1), entry("eq2", "22" * 16 + "," + "5c" * 16, 2), entry("range", "30" * 16 + "," + "09" * 16, 3), entry("sign", "", 4, 0), entry("low", ",".join(low), 5)))
             self.assertEqual({c.header_block: c.loop.idle_bytes for c in got}, {1: 255, 2: 254, 3: 10, 4: 128, 5: 254})
             self.assertEqual({c.header_block: d.verdict for c, d in zip(got, decided(*got))}, {1: ACCEPTED, 2: ACCEPTED, 3: REJECTED, 4: ACCEPTED, 5: ACCEPTED})
-            for cls, bad in (("range", ""), ("range", "2"), ("range", "zz" * 16), ("eq1", ""), ("eq1", "22")):
+            for cls, bad in (("range", ""), ("range", "2"), ("range", "zz" * 16), ("eq1", ""), ("eq1", "22"), ("low", ",".join(low[:2]))):
                 (c,) = adapters.from_x86(self.plan_of(d, entry(cls, bad, 3)))
                 self.assertIsNone(c.loop.idle_bytes)
                 self.assertEqual(said(c), {"short_runs": "an unknown number of bytes are skipped, 64 needed"})

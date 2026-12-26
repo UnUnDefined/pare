@@ -333,11 +333,13 @@ def parts_of(roots):
         x, args = stack.pop()
         if args is not None:
             out.append((x, x.decl().kind(), args))
-        elif x.get_id() not in seen:
-            seen.add(x.get_id())
-            args = x.children()
-            stack.append((x, args))
-            stack += [(a, None) for a in args]
+        else:
+            xid = x.get_id()
+            if xid not in seen:
+                seen.add(xid)
+                args = x.children()
+                stack.append((x, args))
+                stack += [(a, None) for a in args]
     return out
 
 
@@ -346,11 +348,12 @@ def narrow(roots):
     does not mention the other bytes."""
     new = {}
     for x, kind, args in parts_of(roots):
+        xid = x.get_id()
         now = [new[a.get_id()] for a in args]
         if kind == z.Z3_OP_EXTRACT:
-            new[x.get_id()] = sliced(*x.decl().params(), now[0])
+            new[xid] = sliced(*x.decl().params(), now[0])
         else:
-            new[x.get_id()] = x if all(a.eq(b) for a, b in zip(args, now)) else x.decl()(*now) if kind != z.Z3_OP_CONCAT else z.Concat(*now)
+            new[xid] = x if all(a.eq(b) for a, b in zip(args, now)) else x.decl()(*now) if kind != z.Z3_OP_CONCAT else z.Concat(*now)
     return [new[r.get_id()] for r in roots]
 
 
@@ -371,14 +374,37 @@ def seems(question):
 def equal_parts(wanted, given, roots):
     """{number of a wanted byte: [(a part of `roots`, which of its bytes)]}, where they are the same for some random inputs with
     given[number]. Only a guess: what is used of it is proved."""
-    parts, widths = {}, {}
-    for x, kind, args in parts_of([*wanted, *given, *roots]):
-        if kind == z.Z3_OP_UNINTERPRETED and not args:
-            widths[x.decl().name()] = x.size() if z.is_bv(x) else 1
-    for x, kind, args in parts_of(roots):
-        if args and z.is_bv(x) and (x.size() == 8 or x.size() in (64, 128, 256) and kind != z.Z3_OP_CONCAT):
-            parts[x.get_id()] = x
-    parts = list(parts.values())
+    widths, info, kids = {}, {}, {}
+    seen = set()
+    r_items = [(r, r.get_id()) for r in roots]
+    wg_items = [(r, r.get_id()) for r in (*wanted, *given)]
+    stack = [(r, rid, None) for r, rid in reversed([*wg_items, *r_items])]
+    while stack:
+        x, xid, args = stack.pop()
+        if args is not None:
+            kind = x.decl().kind()
+            if kind == z.Z3_OP_UNINTERPRETED and not args:
+                widths[x.decl().name()] = x.size() if z.is_bv(x) else 1
+            info[xid] = (x, kind, bool(args))
+        elif xid not in seen:
+            seen.add(xid)
+            args = x.children()
+            arg_items = [(a, a.get_id()) for a in args]
+            kids[xid] = [aid for _, aid in arg_items]
+            stack.append((x, xid, args))
+            stack.extend((a, aid, None) for a, aid in arg_items)
+    parts, rseen = [], set()
+    rstack = [(rid, False) for _, rid in reversed(r_items)]
+    while rstack:
+        xid, ready = rstack.pop()
+        if ready:
+            x, kind, has_args = info[xid]
+            if has_args and z.is_bv(x) and (x.size() == 8 or x.size() in (64, 128, 256) and kind != z.Z3_OP_CONCAT):
+                parts.append(x)
+        elif xid not in rseen:
+            rseen.add(xid)
+            rstack.append((xid, True))
+            rstack.extend((aid, False) for aid in kids[xid])
     try:
         run = solver.Evaluator([*wanted, *given, *parts])
     except solver.Reject:  # floating point has no value here

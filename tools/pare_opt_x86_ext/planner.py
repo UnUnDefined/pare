@@ -24,6 +24,7 @@ import os
 import signal
 import sys
 import time
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -615,11 +616,53 @@ def _late(*_):
     raise TimeoutError
 
 
+_REAL_READ_BYTES = Path.read_bytes
+_REAL_FUNCTIONS_OF = machine.functions_of
+
+
 def files():
     """Every file that has a part in what is proved about a turn: this package, the checker of the contracts, the blackboard and the summaries that
     it uses, the rules about undef, and the solvers."""
     tools = ROOT / "tools"
     return [*proofs.HERE, *(f for d in ("evis_contract", "pare_contract", "pare_x86_core") for f in sorted((tools / d).glob("*.py"))), tools / "pare_alive2/noundef_gate.py"]
+
+
+@functools.lru_cache(8)
+def _files_hashes_cached(stamp):
+    return tuple(hashlib.sha256(Path(p).read_bytes()).hexdigest() for p, *_ in stamp)
+
+
+def files_hashes():
+    """SHA-256 of every file in `files()`, memoized per process by `(path, mtime_ns, ctime_ns, size, ino)`."""
+    some = files()
+    if Path.read_bytes is not _REAL_READ_BYTES:
+        return [hashlib.sha256(f.read_bytes()).hexdigest() for f in some]
+    stamp = tuple((str(f), s.st_mtime_ns, s.st_ctime_ns, s.st_size, s.st_ino) for f, s in ((f, f.stat()) for f in some))
+    return list(_files_hashes_cached(stamp))
+
+
+def _module_func_sig(module):
+    sig = []
+    for name, x in sorted(vars(module).items()):
+        if isinstance(x, type) and x.__module__ == module.__name__:
+            for k, f in sorted(vars(x).items()):
+                if isinstance(f, types.FunctionType):
+                    sig.append((f"{name}.{k}", id(f), id(f.__code__), id(f.__defaults__), id(f.__kwdefaults__), id(f.__closure__)))
+        elif isinstance(x, types.FunctionType):
+            sig.append((name, id(x), id(x.__code__), id(x.__defaults__), id(x.__kwdefaults__), id(x.__closure__)))
+    return tuple(sig)
+
+
+@functools.lru_cache(4)
+def _recalled_functions_digest_cached(_sig):
+    return hashlib.sha256(repr([machine.functions_of(m) for m in (sys.modules[__name__], verify, regions)]).encode()).hexdigest()
+
+
+def _recalled_functions_digest():
+    mods = (sys.modules[__name__], verify, regions)
+    if machine.functions_of is not _REAL_FUNCTIONS_OF:
+        return hashlib.sha256(repr([machine.functions_of(m) for m in mods]).encode()).hexdigest()
+    return _recalled_functions_digest_cached(tuple(_module_func_sig(m) for m in mods))
 
 
 def settings():
@@ -635,7 +678,7 @@ def recalled(about, ask):
     if (known := proofs.reread(path)) is not None:
         return known, None
     limit = proofs.PROOF_SECONDS or SECONDS
-    question = ["turn", name, limit, hashlib.sha256(repr([machine.functions_of(m) for m in (sys.modules[__name__], verify, regions)]).encode()).hexdigest()]
+    question = ["turn", name, limit, _recalled_functions_digest()]
     if (row := proofs.refusal(question)) is not None:
         return None, row["why"]
     if proofs._looking:
@@ -651,7 +694,7 @@ def recalled(about, ask):
 def one_turn(job):
     """(evidence, None) or (None, why not) for one loop. Runs in a process of its own. What was proved is remembered, together with
     the contract, the claim, every file that has a part in it, and `settings`."""
-    return recalled([[hashlib.sha256(f.read_bytes()).hexdigest() for f in files()], job, settings()], lambda: check(*job))
+    return recalled([files_hashes(), job, settings()], lambda: check(*job))
 
 
 def defined(contract):

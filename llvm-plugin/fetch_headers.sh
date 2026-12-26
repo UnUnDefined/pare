@@ -26,9 +26,26 @@ if [ "$have" != "$RUSTC_COMMIT" ]; then
 fi
 SYSROOT=$(rustc --print sysroot)
 
+STAMP=$DEV/.libllvm-verified
+
+stamp_of() {
+  [ -f "$DEV/lib/$LIB" ] && [ -f "$SYSROOT/lib/$LIB" ] && [ -f "$DEV/include/llvm/Support/VCSRevision.h" ] || return 1
+  printf '%s|%s|%s|%s\n' "$RUSTC_COMMIT" "$LLVM_COMMIT" "$SYSROOT" \
+    "$(stat -c '%s:%Y:%Z:%i' "$DEV/lib/$LIB" "$SYSROOT/lib/$LIB" "$DEV/include/llvm/Support/VCSRevision.h" | tr '\n' '|')"
+}
+
 check() {
+  local cur
+  cur=$(stamp_of) || return 1
+  if [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$cur" ]; then
+    return 0
+  fi
   grep -q "$LLVM_COMMIT" "$DEV/include/llvm/Support/VCSRevision.h" || return 1
-  cmp -s "$DEV/lib/$LIB" "$SYSROOT/lib/$LIB"
+  cmp -s "$DEV/lib/$LIB" "$SYSROOT/lib/$LIB" || return 1
+  local tmp="$STAMP.$$"
+  if printf '%s\n' "$cur" > "$tmp" 2>/dev/null; then
+    mv -f "$tmp" "$STAMP" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+  fi
 }
 
 if [ -f "$DEV/include/llvm/Config/llvm-config.h" ] && check; then

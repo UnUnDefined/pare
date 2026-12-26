@@ -34,6 +34,7 @@ if str(ROOT / "tools") not in sys.path:
 
 from evis_opt import arbiter, plan_schema  # noqa: E402
 from evis_opt.types import CostVector, LoopFacts, OptCandidate  # noqa: E402
+from pare_contract import schema  # noqa: E402
 from pare_opt_x86 import byte_class  # noqa: E402
 
 EARLY, LATE = "OptimizerEarly", "VectorizerStart"
@@ -94,19 +95,40 @@ class Loops:
     """The facts of the gates for every loop in a folder of contracts, as layer 1 wrote them. How often a loop runs stands in a file of its own next to them
     (loop_profile.evisprof). Contracts from before that file are as good as ever, and then nobody knows it."""
 
-    def __init__(self, folder=None):
+    def __init__(self, folder=None, *, output=None):
         self.of, vector = {}, set()
-        for f in sorted(Path(folder).glob("*.jsonl")) if folder else ():
-            for line in f.read_text(encoding="utf-8").splitlines():
-                x = json.loads(line)
+        if output is None and folder and Path(folder).is_dir():
+            try:
+                output = schema.load(folder, check=False)
+            except (schema.SchemaError, ValueError):
+                output = None
+        if output is not None:
+            for x in output.contracts:
                 if x.get("kind") == "loop":
                     m = x["metadata"]
                     self.of.setdefault((m["function"], m["hook"], m["header_block"]), x)
                 elif x.get("loops") and "vectorized_loops" in x:
                     vector |= {(x["function"], y["source"]) for y in x["loops"] if y["kind"] == "vector" and y.get("source")}
+            for x in output.post_opt:
+                if x.get("loops") and "vectorized_loops" in x:
+                    vector |= {(x["function"], y["source"]) for y in x["loops"] if y["kind"] == "vector" and y.get("source")}
+        else:
+            for f in sorted(Path(folder).glob("*.jsonl")) if folder else ():
+                for line in f.read_text(encoding="utf-8").splitlines():
+                    x = json.loads(line)
+                    if x.get("kind") == "loop":
+                        m = x["metadata"]
+                        self.of.setdefault((m["function"], m["hook"], m["header_block"]), x)
+                    elif x.get("loops") and "vectorized_loops" in x:
+                        vector |= {(x["function"], y["source"]) for y in x["loops"] if y["kind"] == "vector" and y.get("source")}
         self.vector = vector
         self.count = collections.Counter(k[:2] for k in self.of)
         self.profile = _profile(folder) if folder else {}
+
+    @classmethod
+    def from_output(cls, output, folder=None):
+        """Build from an already-parsed `schema.Output` without re-reading contract JSONL files."""
+        return cls(folder, output=output)
 
     def __bool__(self):
         return bool(self.of)

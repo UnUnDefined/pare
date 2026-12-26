@@ -196,18 +196,21 @@ class Sums:
 
     def goal(self, x):
         """The same goal, or one with the sums in one form"""
-        if any(kind == z.Z3_OP_BMUL for _, kind, _ in proofs.parts_of([x])):
-            x = self.folded(x)
-            if any(kind == z.Z3_OP_BMUL and self.factor(y) is not None for y, kind, _ in proofs.parts_of([x])):
-                self.used = self.bits(x)
-                return self.same(x)
+        parts = proofs.parts_of([x])
+        if any(kind == z.Z3_OP_BMUL for _, kind, _ in parts):
+            folded_x = self.folded(x, parts)
+            parts = parts if folded_x.eq(x) else proofs.parts_of([folded_x])
+            x = folded_x
+            if any(kind == z.Z3_OP_BMUL and self.factor(y) is not None for y, kind, _ in parts):
+                self.used = self.bits(x, parts)
+                return self.same(x, parts)
         return x
 
     @staticmethod
-    def bits(x):
+    def bits(x, parts=None):
         """{number of a term: how many of its low bits the terms around it look at}. It only decides which form a sum gets."""
         used = {}
-        for y, kind, args in reversed(proofs.parts_of([x])):
+        for y, kind, args in reversed(proofs.parts_of([x]) if parts is None else parts):
             for at, a in enumerate(args):
                 if z.is_bv(a):
                     n, whole = used.get(y.get_id(), 0), a.size()
@@ -220,11 +223,15 @@ class Sums:
                     used[a.get_id()] = max(used.get(a.get_id(), 0), min(n, whole))
         return used
 
-    def folded(self, x):
+    def folded(self, x, parts=None):
         """Numbers in the place of terms without symbols, such as the constant of a product that is extended first"""
+        xid = x.get_id()
+        if xid in self.numbers:
+            return self.numbers[xid]
         number = lambda v: z.is_bv_value(v) or z.is_true(v) or z.is_false(v)  # noqa: E731
-        for y, kind, args in proofs.parts_of([x]):
-            if y.get_id() in self.numbers:
+        for y, kind, args in (proofs.parts_of([x]) if parts is None else parts):
+            yid = y.get_id()
+            if yid in self.numbers:
                 continue
             self.kept.append(y)
             now = [self.numbers[a.get_id()] for a in args]
@@ -235,8 +242,8 @@ class Sums:
                     self.ask(new, least)
                     new = least
             self.kept.append(new)
-            self.numbers[y.get_id()] = new
-        return self.numbers[x.get_id()]
+            self.numbers[yid] = new
+        return self.numbers[xid]
 
     def form(self, x):
         """(constant, {number of a part: (part, factor)})"""
@@ -272,10 +279,14 @@ class Sums:
     def key(self, x):
         return x.get_id(), self.used.get(x.get_id())
 
-    def same(self, x):
+    def same(self, x, parts=None):
         """The same term with its sums in one form"""
-        for y, kind, args in proofs.parts_of([x]):
-            if self.key(y) in self.done:
+        xk = self.key(x)
+        if xk in self.done:
+            return self.done[xk]
+        for y, kind, args in (proofs.parts_of([x]) if parts is None else parts):
+            yk = self.key(y)
+            if yk in self.done:
                 continue
             self.kept.append(y)
             if self.linear(y):
@@ -285,8 +296,8 @@ class Sums:
                 new = y if all(a.eq(b) for a, b in zip(args, now)) else z.Concat(*now) if kind == z.Z3_OP_CONCAT else y.decl()(*now)
                 if kind == z.Z3_OP_SIGN_EXT and new.arg(0).decl().kind() == z.Z3_OP_EXTRACT:
                     new = self.extended(new)
-            self.done[self.key(y)] = new
-        return self.done[self.key(x)]
+            self.done[yk] = new
+        return self.done[xk]
 
     def extended(self, x):
         """A number that is extended, cut to what it was, and extended again"""

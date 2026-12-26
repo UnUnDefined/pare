@@ -10,6 +10,7 @@ Each way to such a call is an exit of kind "fallback", and its condition is in `
 contract is complete for the fast path alone. `full` tells the two apart, and nothing may count or use
 one as the other.
 """
+import functools
 import hashlib
 import json
 from pathlib import Path
@@ -517,21 +518,54 @@ class Output:
         return (self.contracts, self.summaries)[i]
 
 
-def load(path, check=True):
-    """Plugin output from a file or a directory. Unpacks as (contracts, summaries), see Output."""
-    path = Path(path)
-    out = Output()
-    for f in sorted(path.glob("*.jsonl")) if path.is_dir() else [path]:
+_LOAD_SMALL_BYTES = 65536
+
+
+def _load_stamp(path):
+    """Cache key over file metadata `(path, mtime_ns, ctime_ns, size, ino)`; adds a fast blake2b tag for tiny test files."""
+    files = sorted(path.glob("*.jsonl")) if path.is_dir() else [path]
+    entries = [(str(f), s.st_mtime_ns, s.st_ctime_ns, s.st_size, s.st_ino) for f, s in ((f, f.stat()) for f in files)]
+    if entries and sum(e[3] for e in entries) <= _LOAD_SMALL_BYTES:
+        return tuple((*e, hashlib.blake2b(Path(e[0]).read_bytes(), digest_size=16).digest()) for e in entries)
+    return tuple(entries)
+
+
+@functools.lru_cache(maxsize=8)
+def _load_cached(resolved, check, stamp):
+    contracts, summaries, post_opt = [], [], []
+    for entry in stamp:
+        f = Path(entry[0])
         closed = False
         with open(f, encoding="utf-8") as fh:
             for line in fh:
                 d = json.loads(line)
                 if d.get("schema") == SUMMARY:
-                    out.summaries.append(d)
+                    summaries.append(d)
                     closed = True
                 elif d.get("schema") == POST_OPT:
-                    out.post_opt.append(validate_post_opt(d) if check else d)
+                    post_opt.append(validate_post_opt(d) if check else d)
                 else:
-                    out.contracts.append(validate(d) if check else d)
+                    contracts.append(validate(d) if check else d)
         need(closed, f"{f}: no summary line, the compiler process did not finish writing")
+    return tuple(contracts), tuple(summaries), tuple(post_opt)
+
+
+def _clone_record(d):
+    m = d.get("metadata")
+    return {**d, "metadata": dict(m)} if isinstance(m, dict) else dict(d)
+
+
+def clear_load_cache():
+    """Drop the bounded in-memory `load()` cache."""
+    _load_cached.cache_clear()
+
+
+def load(path, check=True):
+    """Plugin output from a file or a directory. Unpacks as (contracts, summaries), see Output."""
+    path = Path(path)
+    contracts, summaries, post_opt = _load_cached(str(path.resolve()), bool(check), _load_stamp(path))
+    out = Output()
+    out.contracts = [_clone_record(c) for c in contracts]
+    out.summaries = [dict(s) for s in summaries]
+    out.post_opt = [dict(p) for p in post_opt]
     return out

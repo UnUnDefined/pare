@@ -148,7 +148,7 @@ def _loaded(folder, stamp):
             continue  # the parsers take a fast path too, and the blackboard has nothing to say about this one
         routes.setdefault(slot_of(c), []).append(router.route(bb, mode="compile"))
     alone = {f: xs[0] for f, xs in functions.items() if xs[0] is not None and all(x is not None and x.digest == xs[0].digest for x in xs)}  # the same in every module
-    return PlanContext(Path(folder), adapters.Loops(folder), routes, tuple(found.contracts), boards, said, {f: s for f, s in alone.items() if s.pure or -1 not in s.writes_args}, finished=tuple(after.values()), undefined=frozenset(undefined))
+    return PlanContext(Path(folder), adapters.Loops(folder, output=found), routes, tuple(found.contracts), boards, said, {f: s for f, s in alone.items() if s.pure or -1 not in s.writes_args}, finished=tuple(after.values()), undefined=frozenset(undefined))
 
 
 def load(contracts):
@@ -317,7 +317,19 @@ def plugin():
 # What only reads answers that are there already. An edit of these leaves every proof as it was, and the plan is put together anew each time.
 AFTERWARDS = ("evis_cli/driver.py", "evis_opt/adapters.py", "evis_opt/arbiter.py", "evis_opt/plan.py", "evis_opt/types.py")
 # Variables about where, how fast and how loudly a planner works, as in evis_bench/dev84_cache.py. All others may change what it finds.
-NEUTRAL = re.compile(r"(EVIS|PARE)_(WORKERS|JOBS|BUILD_JOBS|MAX_CPU_SLOTS|SLOT_\w+|TEST_\w+|DEV84_\w+|DEV_CACHE|NO_DEV_CACHE|PROOF_CACHE|CACHE_KEY|CONTRACT_CACHE|CONTRACT_CACHE_KEY|CPP_CACHE|PLUGIN|PYTHON|VERBOSE|KEEP)")
+NEUTRAL = re.compile(
+    r"(EVIS|PARE)_("
+    r"WORKERS|JOBS|BUILD_JOBS|MAX_CPU_SLOTS|SLOT_\w+|TEST_\w+|DEV84_\w+"
+    r"|DEV_CACHE|NO_DEV_CACHE|PROOF_CACHE|NO_PROOF_CACHE|CACHE_KEY"
+    r"|CONTRACT_CACHE|CONTRACT_CACHE_KEY|CPP_CACHE|CLANG_CACHE|LLVM_CACHE"
+    r"|TRAIN_CC_CACHE|VAL_FRESH_CACHE|GLOBAL_ANTT_CACHE|NAMES_DISK_CACHE"
+    r"|PLUGIN|PYTHON|PYTHON_SET|CC_NAME|CLANG|VERBOSE|KEEP|KEEP_Z3|LOG"
+    r"|STRICT|BACKEND|SINGLE_FRONTEND|CRATES|ACCEL_OUT|NO_ACCEL|RUST_SYMEX"
+    r"|SOLVER_SERIAL|WORKER_MAX_RSS_MB|WERROR|ASAN|CHECKPOINT_SAVE|CHECKPOINT_LOAD"
+    r"|PARE_BV_SAT|YICES_BIN|LEE_SAT|SECOND_SOLVER|BZ_SAT_SOLVER|YICES_DELEGATE"
+    r"|ACKERMANN_LEE|ACKERMANN_VERIFY|ACKERMANN_ORDER"
+    r")"
+)
 # Folder of a survey -> what its planner takes from the plugins (`native`). One that is not listed here depends on everything.
 READS = {"vec": ("copy", "x86_ext"), "reduce": ("copy", "x86_ext"), "seq": ("seq",), "parsers": ("seq", "parsers"), "subset_scan.jsonl": ("seq", "parsers"), "hints": (), "clang_guard": ()}
 LOADS_PLUGIN = {"seq", "parsers", "subset_scan.jsonl", "vec"}  # `compiled` / `bitops_proofs` let libevis.so write kernels: opt -load-pass-plugin
@@ -334,15 +346,67 @@ def _hashed(paths, root=None):
     return h.hexdigest()
 
 
-def _named_in(path, tools):
-    s = path.stat()
-    return _names(path, tools, s.st_mtime_ns, s.st_size)
+_TARGET_RE = re.compile(rb"""\[\s*["']target["']\s*\]|\.get\(\s*["']target["']|["']features_attribute["']""")
+_NAMES_CACHE_VERSION = 2
+_NAMES_MEM = {}  # (str(tools), layout_hash) -> {rel_posix: (mtime_ns, size, ctime_ns, ino, rel_deps_tuple, has_target_ref)}
+_SCAN_SKIP_DIRS = frozenset(("pare_bench", "__pycache__", ".git", "target", "node_modules"))
+_SCAN_SKIP_SUBSTRS = ("val3", "val4", "val_fresh_v4", "sealed_test")
 
 
-@functools.lru_cache(None)
-def _names(path, tools, *_):
-    """The files below `tools` that a Python file may load: whatever it imports, at the top or inside a function, and every text in it that is the name of
-    a module or the path of a Python file, for those that are loaded by name."""
+def _scan_tools(tools):
+    """Single fast `os.scandir` pass over `tools` -> `(layout_hash, py_stats)` where
+    `py_stats` maps `rel_posix -> (mtime_ns, size, ctime_ns, ino)` for all `.py` files."""
+    dirs, py_stats = [], {}
+    stack = [("", str(tools))]
+    while stack:
+        rel_dir, cur_dir = stack.pop()
+        try:
+            it = os.scandir(cur_dir)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                name = entry.name
+                if name in _SCAN_SKIP_DIRS or any(s in name for s in _SCAN_SKIP_SUBSTRS):
+                    continue
+                rel = f"{rel_dir}/{name}" if rel_dir else name
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append(rel)
+                        stack.append((rel, entry.path))
+                    elif name.endswith(".py") and entry.is_file(follow_symlinks=True):
+                        st = entry.stat(follow_symlinks=True)
+                        py_stats[rel] = (st.st_mtime_ns, st.st_size, st.st_ctime_ns, st.st_ino)
+                except OSError:
+                    continue
+    dirs.sort()
+    layout_hash = hashlib.sha256(json.dumps([dirs, sorted(py_stats)], separators=(",", ":")).encode()).hexdigest()
+    return layout_hash, py_stats
+
+
+def _names_disk_cache_path(tools):
+    """Path to the persistent `_names` AST cache for `tools`, or None when disabled."""
+    flag = (os.environ.get("EVIS_NAMES_DISK_CACHE") or "").strip().lower()
+    if flag in ("0", "off", "false", "no"):
+        return None
+    if os.environ.get("EVIS_NO_PROOF_CACHE") == "1":
+        return None
+    proof_cache = os.environ.get("EVIS_PROOF_CACHE")
+    if proof_cache is not None and proof_cache.strip().lower() in ("", "0", "off", "none"):
+        return None
+    if proof_cache and proof_cache.strip().lower() not in ("1", "on"):
+        base = Path(proof_cache).expanduser().absolute() / "names"
+    elif xdg := (os.environ.get("XDG_CACHE_HOME") or "").strip():
+        base = Path(xdg).expanduser().absolute() / "evis-proof-cache" / "names"
+    else:
+        base = Path.home() / ".cache" / "evis-proof-cache" / "names"
+    tag = hashlib.sha256(str(tools.resolve()).encode()).hexdigest()[:16]
+    return base / f"names-v{_NAMES_CACHE_VERSION}-{tag}.json"
+
+
+def _parse_names_and_target(path, tools):
+    """Parse `path` once to compute `(sorted_rel_deps_tuple, has_target_ref)`."""
+    raw = path.read_bytes()
     out, package = set(), path.relative_to(tools).parts[:-1]
 
     def module(name):
@@ -356,7 +420,7 @@ def _names(path, tools, *_):
                 if (at / f"{x}.py").is_file():
                     out.add(at / f"{x}.py")
                 return
-    for n in ast.walk(ast.parse(path.read_bytes())):
+    for n in ast.walk(ast.parse(raw)):
         if isinstance(n, ast.Import):
             for a in n.names:
                 module(a.name)
@@ -369,14 +433,97 @@ def _names(path, tools, *_):
                 module(n.value)
             elif re.fullmatch(r"[\w./-]+\.py", n.value):
                 out |= {f.resolve() for f in (tools.parent / n.value, tools / n.value, path.parent / n.value) if f.is_file() and f.resolve().is_relative_to(tools)}
-    return out
+    return tuple(sorted(f.relative_to(tools).as_posix() for f in out)), bool(_TARGET_RE.search(raw))
 
 
-def sources(root=None):
-    """Every file that planning runs: the engines in evis_opt and all that they load, however indirectly. Nobody keeps a list, so a planner that is used
-    from now on counts from now on, and one that nobody loads does not. The library in Rust that rewrites formulas comes with its sources. Nothing
-    here runs a benchmark, and the blind ones are not to be opened."""
+class _NamesSession:
+    """Per-walk lookup for `_names` backed by an in-memory map + optional atomic disk cache."""
+
+    def __init__(self, tools):
+        self.tools = tools
+        self.layout, self.py_stats = _scan_tools(tools)
+        self.key = (str(tools), self.layout)
+        self.disk_path = _names_disk_cache_path(tools)
+        self.mem = _NAMES_MEM.setdefault(self.key, {}) if self.disk_path is not None else None
+        self.dirty = False
+        if self.disk_path is not None:
+            if not self.mem:
+                self._load_disk()
+            if not self.disk_path.is_file():
+                self.dirty = True
+            if len(_NAMES_MEM) > 8:
+                for old in list(_NAMES_MEM)[:-8]:
+                    if old != self.key:
+                        _NAMES_MEM.pop(old, None)
+
+    def _load_disk(self):
+        try:
+            data = json.loads(self.disk_path.read_bytes())
+            if (
+                isinstance(data, dict)
+                and data.get("version") == _NAMES_CACHE_VERSION
+                and data.get("python") == list(sys.version_info[:2])
+                and data.get("layout") == self.layout
+                and isinstance(data.get("files"), dict)
+            ):
+                for rel, rec in data["files"].items():
+                    if isinstance(rec, list) and len(rec) == 6 and isinstance(rec[4], list) and isinstance(rec[5], bool):
+                        self.mem[rel] = (rec[0], rec[1], rec[2], rec[3], tuple(rec[4]), rec[5])
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def deps(self, path):
+        rel = path.relative_to(self.tools).as_posix()
+        st = self.py_stats.get(rel)
+        if st is None:
+            s = path.stat()
+            st = (s.st_mtime_ns, s.st_size, s.st_ctime_ns, s.st_ino)
+        if self.mem is None:
+            return _names(path, self.tools, *st, self.layout)
+        hit = self.mem.get(rel)
+        if hit is not None and hit[:4] == st:
+            return [self.tools / r for r in hit[4]]
+        rel_deps, has_target = _parse_names_and_target(path, self.tools)
+        self.mem[rel] = (*st, rel_deps, has_target)
+        self.dirty = True
+        return [self.tools / r for r in rel_deps]
+
+    def save(self):
+        if not self.dirty or self.disk_path is None or self.mem is None:
+            return
+        try:
+            self.disk_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": _NAMES_CACHE_VERSION,
+                "python": list(sys.version_info[:2]),
+                "layout": self.layout,
+                "files": {
+                    rel: [rec[0], rec[1], rec[2], rec[3], list(rec[4]), rec[5]]
+                    for rel, rec in sorted(self.mem.items())
+                    if rel in self.py_stats and rec[:4] == self.py_stats[rel]
+                },
+            }
+            publish(self.disk_path, json.dumps(payload, separators=(",", ":")).encode())
+        except OSError:
+            pass
+
+
+def _named_in(path, tools):
+    s = path.stat()
+    return _names(path, tools, s.st_mtime_ns, s.st_size)
+
+
+@functools.lru_cache(None)
+def _names(path, tools, *_):
+    """The files below `tools` that a Python file may load: whatever it imports, at the top or inside a function, and every text in it that is the name of
+    a module or the path of a Python file, for those that are loaded by name."""
+    rel_deps, _ = _parse_names_and_target(path, tools)
+    return {tools / r for r in rel_deps}
+
+
+def _sources_with_session(root=None):
     tools, seen = Path(root or ROOT).resolve() / "tools", set()
+    sess = _NamesSession(tools)
     todo = [f for f in sorted((tools / "evis_opt").glob("*.py")) if not f.name.startswith("test_")]
     while todo:
         f = todo.pop()
@@ -384,10 +531,18 @@ def sources(root=None):
         if f in seen or inside[0] == "pare_bench" or f.name.startswith("test_"):
             continue
         seen.add(f)
-        todo += _named_in(f, tools)
+        todo += sess.deps(f)
+    sess.save()
     if any(f.relative_to(tools).parts[0] == "evis_accel" for f in seen):
         seen |= {f for f in (tools / "evis_accel").rglob("*") if f.suffix in (".rs", ".sh", ".toml", ".lock") and f.is_file()}
-    return sorted(seen)
+    return sorted(seen), sess
+
+
+def sources(root=None):
+    """Every file that planning runs: the engines in evis_opt and all that they load, however indirectly. Nobody keeps a list, so a planner that is used
+    from now on counts from now on, and one that nobody loads does not. The library in Rust that rewrites formulas comes with its sources. Nothing
+    here runs a benchmark, and the blind ones are not to be opened."""
+    return _sources_with_session(root)[0]
 
 
 _SUBFAMILIES = frozenset(("coldexit", "dynout", "walker", "fission"))
@@ -476,6 +631,7 @@ def family_sources(family, root=None):
     skip -= set(seeds)
     # Never traverse direct-only bridge files (e.g. `_context.py`, sibling engine modules); hash them directly.
     skip |= direct - set(seeds)
+    sess = _NamesSession(tools)
     seen, todo = set(), [f for f in seeds if f.is_file()]
     while todo:
         f = todo.pop()
@@ -483,7 +639,8 @@ def family_sources(family, root=None):
         if f in seen or f in skip or inside[0] == "pare_bench" or f.name.startswith("test_"):
             continue
         seen.add(f)
-        todo += _named_in(f, tools)
+        todo += sess.deps(f)
+    sess.save()
     seen |= {f for f in direct if f.is_file()}
     for f in list(seen):
         cur = f.parent
@@ -576,7 +733,14 @@ def depends(ctx, *survey, **more):
             _hashed([ROOT / "tools" / x for x in AFTERWARDS], ROOT) if not known or families & MAKES_COSTS else None, steer, more]
     inside = [f for p in survey for f in (files(p, "*") if p.is_dir() else [p]) if f.is_file()]
     # The names of these files have the number of a process in them, so only what is in them counts.
-    data = sorted(hashlib.sha256(f.read_bytes()).hexdigest() for f in (*inside, *files(ctx.contracts, "*.jsonl")))
+    cfiles = files(ctx.contracts, "*.jsonl")
+    cstamp = tuple((f.name, s.st_mtime_ns, s.st_ctime_ns, s.st_size, s.st_ino) for f, s in ((f, f.stat()) for f in cfiles))
+    ckey = ("contract_hashes", cstamp)
+    chashes = ctx.memo.get(ckey)
+    if chashes is None:
+        chashes = [hashlib.sha256(f.read_bytes()).hexdigest() for f in cfiles]
+        ctx.memo[ckey] = chashes
+    data = sorted([*(hashlib.sha256(f.read_bytes()).hexdigest() for f in inside), *chashes])
     out = Depends(_digest([base, data, ctx.said()]))
     if known and len(survey) == 1 and (survey[0].is_dir() or survey[0].suffix == ".jsonl"):
         out.base, out.ctx, out.folder, out.family, out.subfamily = _digest(base), ctx, survey[0], next(iter(families)), next(iter(subfamilies))
@@ -587,14 +751,30 @@ def _digest(x):
     return hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()
 
 
-_TARGET_RE = re.compile(rb"""\[\s*["']target["']\s*\]|\.get\(\s*["']target["']|["']features_attribute["']""")
-
-
 @functools.lru_cache(None)
 def _target_readers():
     """Files in `_planning()` that inspect a contract's target/features metadata."""
     here = Path(__file__).resolve()
-    return frozenset(f.relative_to(ROOT / "tools").as_posix() for f in _planning() if f != here and _TARGET_RE.search(f.read_bytes()))
+    base = ROOT.resolve()
+    tools = base / "tools"
+    after = {tools / x for x in AFTERWARDS}
+    all_src, sess = _sources_with_session(base)
+    planned = [f for f in all_src if f not in after]
+    out = set()
+    for f in planned:
+        if f == here:
+            continue
+        if sess.mem is not None and f.suffix == ".py":
+            rel = f.relative_to(tools).as_posix()
+            st = sess.py_stats.get(rel)
+            hit = sess.mem.get(rel)
+            if hit is not None and st is not None and hit[:4] == st:
+                if hit[5]:
+                    out.add(rel)
+                continue
+        if _TARGET_RE.search(f.read_bytes()):
+            out.add(f.relative_to(tools).as_posix())
+    return frozenset(out)
 
 
 def blind_to_target():
